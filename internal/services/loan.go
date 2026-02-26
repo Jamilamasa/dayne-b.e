@@ -38,6 +38,7 @@ type LoanService struct {
 	cfg         *config.Config
 	loanRepo    *repository.LoanRepo
 	paymentRepo *repository.PaymentRepo
+	adjustRepo  *repository.AdjustmentRepo
 	auditRepo   *repository.AuditRepo
 	mailer      *mailer.Mailer
 	storage     *storage.Client
@@ -47,6 +48,7 @@ func NewLoanService(
 	cfg *config.Config,
 	loanRepo *repository.LoanRepo,
 	paymentRepo *repository.PaymentRepo,
+	adjustRepo *repository.AdjustmentRepo,
 	auditRepo *repository.AuditRepo,
 	m *mailer.Mailer,
 	st *storage.Client,
@@ -55,6 +57,7 @@ func NewLoanService(
 		cfg:         cfg,
 		loanRepo:    loanRepo,
 		paymentRepo: paymentRepo,
+		adjustRepo:  adjustRepo,
 		auditRepo:   auditRepo,
 		mailer:      m,
 		storage:     st,
@@ -79,6 +82,11 @@ type CreatePaymentInput struct {
 	Note           *string
 	ProofObjectKey *string
 	ProofFilename  *string
+}
+
+type CreateWaiverInput struct {
+	Amount float64
+	Note   *string
 }
 
 type PresignProofInput struct {
@@ -124,6 +132,14 @@ type PaymentData struct {
 	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
+type WaiverData struct {
+	ID        string    `json:"id"`
+	Amount    float64   `json:"amount"`
+	Note      *string   `json:"note,omitempty"`
+	ActorType string    `json:"actor_type"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type AuditEventData struct {
 	ID           string                 `json:"id"`
 	ActorType    string                 `json:"actor_type"`
@@ -137,6 +153,7 @@ type LoanSummary struct {
 	TotalAmount             float64   `json:"total_amount"`
 	TotalPaidSubmitted      float64   `json:"total_paid_submitted"`
 	TotalPaidApproved       float64   `json:"total_paid_approved"`
+	TotalWaived             float64   `json:"total_waived"`
 	RemainingBalance        float64   `json:"remaining_balance"`
 	PendingPaymentCount     int       `json:"pending_payment_count"`
 	ProgressPercent         float64   `json:"progress_percent"`
@@ -147,6 +164,7 @@ type LoanSummary struct {
 type LoanDetails struct {
 	Loan        LoanData         `json:"loan"`
 	Payments    []PaymentData    `json:"payments"`
+	Waivers     []WaiverData     `json:"waivers"`
 	Summary     LoanSummary      `json:"summary"`
 	Links       LoanLinks        `json:"links"`
 	AuditEvents []AuditEventData `json:"audit_events"`
@@ -362,6 +380,79 @@ func (s *LoanService) RejectPayment(ctx context.Context, publicToken, paymentID,
 	return s.reviewPayment(ctx, publicToken, paymentID, models.PaymentStatusRejected, &trimmed)
 }
 
+func (s *LoanService) CreateLoanWaiver(ctx context.Context, publicToken string, input CreateWaiverInput) (*LoanDetails, error) {
+	loan, err := s.loanRepo.GetByPublicToken(ctx, strings.TrimSpace(publicToken))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrLoanNotFound
+		}
+		return nil, fmt.Errorf("load loan: %w", err)
+	}
+	if loan.Status == models.LoanStatusCompleted {
+		return nil, ErrLoanCompleted
+	}
+
+	amountCents, err := models.AmountToCents(input.Amount)
+	if err != nil {
+		return nil, fmt.Errorf("invalid waiver amount: %w", err)
+	}
+
+	payments, err := s.paymentRepo.ListByLoanID(ctx, loan.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load payments: %w", err)
+	}
+	adjustments, err := s.adjustRepo.ListByLoanID(ctx, loan.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load adjustments: %w", err)
+	}
+	summary := calculateSummary(loan, payments, adjustments, time.Now().UTC())
+	remainingCents := int64(math.Round(summary.RemainingBalance * 100))
+	if amountCents > remainingCents {
+		return nil, fmt.Errorf("waiver amount cannot exceed remaining balance")
+	}
+
+	adjustment := &models.BalanceAdjustment{
+		ID:          uuid.NewString(),
+		LoanID:      loan.ID,
+		AmountCents: amountCents,
+		Note:        trimOptionalString(input.Note),
+		ActorType:   auditActorLender,
+	}
+	if err := s.adjustRepo.Create(ctx, adjustment); err != nil {
+		return nil, fmt.Errorf("create loan waiver: %w", err)
+	}
+
+	s.recordAuditEvent(ctx, loan.ID, auditActorLender, loan.LenderEmail, "loan.waiver_applied", map[string]interface{}{
+		"waiver_id": adjustment.ID,
+		"amount":    models.CentsToAmount(adjustment.AmountCents),
+		"currency":  loan.Currency,
+		"note":      adjustment.Note,
+	})
+
+	adjustments, err = s.adjustRepo.ListByLoanID(ctx, loan.ID)
+	if err != nil {
+		return nil, fmt.Errorf("reload adjustments: %w", err)
+	}
+
+	completedLoan, completedNow, err := s.maybeCompleteLoan(ctx, loan, payments, adjustments, auditActorLender, loan.LenderEmail)
+	if err != nil {
+		return nil, err
+	}
+	loan = completedLoan
+
+	auditEvents, err := s.listAuditEvents(ctx, loan.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load audit events: %w", err)
+	}
+
+	details := s.buildLoanDetails(loan, payments, adjustments, auditEvents, false)
+	s.sendLoanWaiverEmail(details, adjustment)
+	if completedNow {
+		s.sendLoanCompletedEmail(details)
+	}
+	return details, nil
+}
+
 func (s *LoanService) reviewPayment(ctx context.Context, publicToken, paymentID, status string, reason *string) (*LoanDetails, error) {
 	loan, err := s.loanRepo.GetByPublicToken(ctx, strings.TrimSpace(publicToken))
 	if err != nil {
@@ -410,8 +501,12 @@ func (s *LoanService) reviewPayment(ctx context.Context, publicToken, paymentID,
 	if err != nil {
 		return nil, fmt.Errorf("load payments: %w", err)
 	}
+	adjustments, err := s.adjustRepo.ListByLoanID(ctx, loan.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load adjustments: %w", err)
+	}
 
-	completedLoan, completedNow, err := s.maybeCompleteLoan(ctx, loan, payments, auditActorLender, loan.LenderEmail)
+	completedLoan, completedNow, err := s.maybeCompleteLoan(ctx, loan, payments, adjustments, auditActorLender, loan.LenderEmail)
 	if err != nil {
 		return nil, err
 	}
@@ -422,7 +517,7 @@ func (s *LoanService) reviewPayment(ctx context.Context, publicToken, paymentID,
 		return nil, fmt.Errorf("load audit events: %w", err)
 	}
 
-	details := s.buildLoanDetails(loan, payments, auditEvents, false)
+	details := s.buildLoanDetails(loan, payments, adjustments, auditEvents, false)
 	s.sendPaymentReviewedEmail(details, payment)
 	if completedNow {
 		s.sendLoanCompletedEmail(details)
@@ -434,6 +529,7 @@ func (s *LoanService) maybeCompleteLoan(
 	ctx context.Context,
 	loan *models.Loan,
 	payments []models.Payment,
+	adjustments []models.BalanceAdjustment,
 	actorType string,
 	actorDisplay string,
 ) (*models.Loan, bool, error) {
@@ -452,7 +548,12 @@ func (s *LoanService) maybeCompleteLoan(
 		}
 	}
 
-	if approvedCents < loan.TotalAmountCents || pendingCount > 0 {
+	var adjustedCents int64
+	for _, adjustment := range adjustments {
+		adjustedCents += adjustment.AmountCents
+	}
+
+	if approvedCents+adjustedCents < loan.TotalAmountCents || pendingCount > 0 {
 		return loan, false, nil
 	}
 
@@ -470,6 +571,7 @@ func (s *LoanService) maybeCompleteLoan(
 	s.recordAuditEvent(ctx, loan.ID, actorType, actorDisplay, "loan.completed", map[string]interface{}{
 		"completed_at":    completedAt.Format(time.RFC3339),
 		"approved_amount": models.CentsToAmount(approvedCents),
+		"waived_amount":   models.CentsToAmount(adjustedCents),
 		"currency":        loan.Currency,
 	})
 
@@ -578,7 +680,11 @@ func (s *LoanService) SendDueReminders(ctx context.Context, onDate time.Time) (i
 		if err != nil {
 			continue
 		}
-		summary := calculateSummary(&loan, payments, date)
+		adjustments, err := s.adjustRepo.ListByLoanID(ctx, loan.ID)
+		if err != nil {
+			continue
+		}
+		summary := calculateSummary(&loan, payments, adjustments, date)
 		if summary.RemainingBalance <= 0 {
 			continue
 		}
@@ -606,11 +712,15 @@ func (s *LoanService) loadLoanDetails(ctx context.Context, loan *models.Loan, in
 	if err != nil {
 		return nil, fmt.Errorf("load payments: %w", err)
 	}
+	adjustments, err := s.adjustRepo.ListByLoanID(ctx, loan.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load adjustments: %w", err)
+	}
 	auditEvents, err := s.listAuditEvents(ctx, loan.ID)
 	if err != nil {
 		return nil, fmt.Errorf("load audit events: %w", err)
 	}
-	return s.buildLoanDetails(loan, payments, auditEvents, includeManageLink), nil
+	return s.buildLoanDetails(loan, payments, adjustments, auditEvents, includeManageLink), nil
 }
 
 func (s *LoanService) listAuditEvents(ctx context.Context, loanID string) ([]models.AuditEvent, error) {
@@ -623,13 +733,18 @@ func (s *LoanService) listAuditEvents(ctx context.Context, loanID string) ([]mod
 func (s *LoanService) buildLoanDetails(
 	loan *models.Loan,
 	payments []models.Payment,
+	adjustments []models.BalanceAdjustment,
 	auditEvents []models.AuditEvent,
 	includeManageLink bool,
 ) *LoanDetails {
-	summary := calculateSummary(loan, payments, time.Now().UTC())
+	summary := calculateSummary(loan, payments, adjustments, time.Now().UTC())
 	paymentData := make([]PaymentData, 0, len(payments))
 	for _, payment := range payments {
 		paymentData = append(paymentData, mapPayment(payment))
+	}
+	waiverData := make([]WaiverData, 0, len(adjustments))
+	for _, adjustment := range adjustments {
+		waiverData = append(waiverData, mapWaiver(adjustment))
 	}
 
 	eventData := make([]AuditEventData, 0, len(auditEvents))
@@ -667,6 +782,7 @@ func (s *LoanService) buildLoanDetails(
 			UpdatedAt:          loan.UpdatedAt,
 		},
 		Payments:    paymentData,
+		Waivers:     waiverData,
 		Summary:     summary,
 		Links:       links,
 		AuditEvents: eventData,
@@ -686,6 +802,16 @@ func mapPayment(payment models.Payment) PaymentData {
 		ReviewedAt:      payment.ReviewedAt,
 		CreatedAt:       payment.CreatedAt,
 		UpdatedAt:       payment.UpdatedAt,
+	}
+}
+
+func mapWaiver(adjustment models.BalanceAdjustment) WaiverData {
+	return WaiverData{
+		ID:        adjustment.ID,
+		Amount:    models.CentsToAmount(adjustment.AmountCents),
+		Note:      adjustment.Note,
+		ActorType: adjustment.ActorType,
+		CreatedAt: adjustment.CreatedAt,
 	}
 }
 
@@ -743,9 +869,10 @@ func (s *LoanService) recordAuditEvent(
 	}
 }
 
-func calculateSummary(loan *models.Loan, payments []models.Payment, now time.Time) LoanSummary {
+func calculateSummary(loan *models.Loan, payments []models.Payment, adjustments []models.BalanceAdjustment, now time.Time) LoanSummary {
 	var submittedCents int64
 	var approvedCents int64
+	var adjustedCents int64
 	pending := 0
 	latestPaymentDate := now
 
@@ -763,15 +890,18 @@ func calculateSummary(loan *models.Loan, payments []models.Payment, now time.Tim
 			pending++
 		}
 	}
+	for _, adjustment := range adjustments {
+		adjustedCents += adjustment.AmountCents
+	}
 
-	remainingCents := loan.TotalAmountCents - submittedCents
+	remainingCents := loan.TotalAmountCents - submittedCents - adjustedCents
 	if remainingCents < 0 {
 		remainingCents = 0
 	}
 
 	progress := 0.0
 	if loan.TotalAmountCents > 0 {
-		progress = (float64(submittedCents) / float64(loan.TotalAmountCents)) * 100
+		progress = (float64(submittedCents+adjustedCents) / float64(loan.TotalAmountCents)) * 100
 		if progress > 100 {
 			progress = 100
 		}
@@ -794,6 +924,7 @@ func calculateSummary(loan *models.Loan, payments []models.Payment, now time.Tim
 		TotalAmount:             models.CentsToAmount(loan.TotalAmountCents),
 		TotalPaidSubmitted:      models.CentsToAmount(submittedCents),
 		TotalPaidApproved:       models.CentsToAmount(approvedCents),
+		TotalWaived:             models.CentsToAmount(adjustedCents),
 		RemainingBalance:        models.CentsToAmount(remainingCents),
 		PendingPaymentCount:     pending,
 		ProgressPercent:         math.Round(progress*100) / 100,
@@ -897,6 +1028,24 @@ func (s *LoanService) sendPaymentReviewedEmail(details *LoanDetails, payment *mo
 		{Name: details.Loan.LenderName, Email: details.Loan.LenderEmail},
 		{Name: details.Loan.BorrowerName, Email: details.Loan.BorrowerEmail},
 	}, fmt.Sprintf("Payment %s", strings.ToLower(statusLabel)), html)
+}
+
+func (s *LoanService) sendLoanWaiverEmail(details *LoanDetails, adjustment *models.BalanceAdjustment) {
+	if s.mailer == nil {
+		return
+	}
+	body := fmt.Sprintf(
+		"A lender waiver of %s %.2f was applied. Updated remaining balance: %s %.2f.",
+		details.Loan.Currency,
+		models.CentsToAmount(adjustment.AmountCents),
+		details.Loan.Currency,
+		details.Summary.RemainingBalance,
+	)
+	html := mailer.BuildSimpleEmail("Loan waiver applied", body, "Open tracker", details.Links.PublicURL)
+	s.mailer.SendMany([]mailer.Recipient{
+		{Name: details.Loan.LenderName, Email: details.Loan.LenderEmail},
+		{Name: details.Loan.BorrowerName, Email: details.Loan.BorrowerEmail},
+	}, "Loan waiver applied", html)
 }
 
 func (s *LoanService) sendLoanCompletedEmail(details *LoanDetails) {

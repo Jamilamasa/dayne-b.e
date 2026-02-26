@@ -7,6 +7,7 @@ Backend API for debt management tracking.
 - Manage and public token links (no login required).
 - Archived read-only loan link after completion.
 - Record monthly payments with optional proof document upload (R2 presigned upload).
+- Lender can apply partial or full loan waivers that reduce remaining debt instantly.
 - Lender approves/rejects payments from public link.
 - Automatic balance/progress/estimated completion calculations.
 - Immutable audit log of all actions (who changed what and when).
@@ -39,6 +40,25 @@ go run ./cmd/api
 
 Server starts at `http://localhost:8080`.
 
+## Deploy on Render
+
+### Option A (recommended): Docker (same style as `@rawdah-api`)
+- This repo now includes:
+  - `Dockerfile`
+  - `.dockerignore`
+  - `render.yaml`
+- In Render, create a **Web Service** with **Environment = Docker**, or use Blueprint deploy.
+
+### Option B: Native Go (without Docker)
+- If you use `Environment = Go`, the build command must point to the API package:
+```bash
+go build -tags netgo -ldflags '-s -w' -o app ./cmd/api
+```
+- Start command:
+```bash
+./app
+```
+
 ## Important endpoints
 - `POST /v1/loans`
 - `GET /v1/loans/manage/:manageToken`
@@ -46,6 +66,7 @@ Server starts at `http://localhost:8080`.
 - `POST /v1/loans/manage/:manageToken/uploads/proof/presign`
 - `GET /v1/loans/public/:publicToken`
 - `GET /v1/loans/archive/:archivedToken`
+- `POST /v1/loans/public/:publicToken/waivers`
 - `POST /v1/loans/public/:publicToken/payments/:paymentID/approve`
 - `POST /v1/loans/public/:publicToken/payments/:paymentID/reject`
 - `GET /v1/loans/archive/:archivedToken/payments/:paymentID/proof-url`

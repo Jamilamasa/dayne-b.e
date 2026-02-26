@@ -43,6 +43,7 @@ func main() {
 
 	loanRepo := repository.NewLoanRepo(db)
 	paymentRepo := repository.NewPaymentRepo(db)
+	adjustRepo := repository.NewAdjustmentRepo(db)
 	auditRepo := repository.NewAuditRepo(db)
 
 	var st *storage.Client
@@ -58,7 +59,7 @@ func main() {
 	}
 
 	m := mailer.New(cfg)
-	loanService := services.NewLoanService(cfg, loanRepo, paymentRepo, auditRepo, m, st)
+	loanService := services.NewLoanService(cfg, loanRepo, paymentRepo, adjustRepo, auditRepo, m, st)
 
 	loanHandler := handlers.NewLoanHandler(loanService)
 	cronHandler := handlers.NewCronHandler(loanService, cfg)
@@ -82,6 +83,7 @@ func main() {
 
 		v1.GET("/loans/public/:publicToken", loanHandler.GetPublicLoan)
 		v1.GET("/loans/archive/:archivedToken", loanHandler.GetArchivedLoan)
+		v1.POST("/loans/public/:publicToken/waivers", loanHandler.CreateLoanWaiver)
 		v1.POST("/loans/public/:publicToken/payments/:paymentID/approve", loanHandler.ApprovePayment)
 		v1.POST("/loans/public/:publicToken/payments/:paymentID/reject", loanHandler.RejectPayment)
 		v1.GET("/loans/public/:publicToken/payments/:paymentID/proof-url", loanHandler.GetProofURLForPublic)

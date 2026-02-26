@@ -211,6 +211,29 @@ func (h *LoanHandler) RejectPayment(c *gin.Context) {
 	c.JSON(http.StatusOK, details)
 }
 
+type createWaiverRequest struct {
+	Amount float64 `json:"amount" binding:"required"`
+	Note   *string `json:"note"`
+}
+
+func (h *LoanHandler) CreateLoanWaiver(c *gin.Context) {
+	var req createWaiverRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+
+	details, err := h.svc.CreateLoanWaiver(c.Request.Context(), c.Param("publicToken"), services.CreateWaiverInput{
+		Amount: req.Amount,
+		Note:   req.Note,
+	})
+	if err != nil {
+		h.respondServiceError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, details)
+}
+
 func (h *LoanHandler) respondServiceError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrLoanNotFound):

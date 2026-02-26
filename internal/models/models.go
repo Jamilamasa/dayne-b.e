@@ -37,6 +37,15 @@ type Payment struct {
 	UpdatedAt       time.Time  `db:"updated_at" json:"updated_at"`
 }
 
+type BalanceAdjustment struct {
+	ID          string    `db:"id" json:"id"`
+	LoanID      string    `db:"loan_id" json:"loan_id"`
+	AmountCents int64     `db:"amount_cents" json:"amount_cents"`
+	Note        *string   `db:"note" json:"note"`
+	ActorType   string    `db:"actor_type" json:"actor_type"`
+	CreatedAt   time.Time `db:"created_at" json:"created_at"`
+}
+
 type AuditEvent struct {
 	ID           string    `db:"id" json:"id"`
 	LoanID       string    `db:"loan_id" json:"loan_id"`
